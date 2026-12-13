@@ -7,3 +7,12 @@ ipkg = "idris2-coverage-core.ipkg"
 type = "local"
 path = "../Idris2Evm"
 ipkg = "idris2-evm.ipkg"
+
+# idris2-evm-coverage.ipkg depends on this; the root pack.toml declared it on
+# 2026-09-30 but this nested config shadows the root, so a build run from this
+# directory (lazy's Makefile `evm-coverage` target) still failed with
+# "Unknown package: idris2-test-suite" (2026-12-14).
+[custom.all.idris2-test-suite]
+type = "local"
+path = "../Idris2TestSuite"
+ipkg = "idris2-test-suite.ipkg"
