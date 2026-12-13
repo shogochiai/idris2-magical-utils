@@ -46,9 +46,16 @@ boundarySpecsFor CoreLib =
   -- Fifth (2026-11-09, Frank): LuciBFF.JsonFast's bounds-checked `string-ref` lambda (748 functions reach it: every JSON
   -- read), collect-trip-bytes (the GC trip), and the socket `poll` the net tests run: executed by the harness, PureComputation.
   -- Without them pkgs/LuciBFF step4 held 1088 Unknown paths and its claim was inadmissible.
+  -- Sixth (2026-12-13): luci pkgs/Luci's run-log line-buffering (Luci.RunLogHeartbeat.lineBufferStdout, added for
+  -- daemon-stall incident 20261210-032317, and Daemon.cmdSubagentResume which calls it first) held the package's only
+  -- 2 Unknown paths — claim_admissible False for every SpecId-scoped step4 claim in the package. Measured ccs:
+  -- `UnclassifiedForeign(C:setvbuf,libc 6)` and `UnclassifiedForeign(C:idris2_getNull, libidris2_support, idris_support.h)`
+  -- (prim__getNullAnyPtr). setvbuf on the process's own stdout and the NULL accessor are executed by the Chez harness
+  -- in-process on every run: no hole, PureComputation, in the denominator.
   , MkEffectBoundarySpec "core" PureComputation ["blodwen-make-mutex", "blodwen-mutex", "blodwen-thread", "collect_safe:sleep", "idrnet_errno", "blodwen-new-buffer", "blodwen-buffer", "setsockopt"
                                                   , "get-thread-id", "time-thread", "sstats-gc-real", "(collections)", "bytes-allocated"
-                                                  , "string-ref", "collect-trip-bytes", "collect_safe:poll"] False
+                                                  , "string-ref", "collect-trip-bytes", "collect_safe:poll"
+                                                  , "setvbuf", "idris2_getNull"] False
   ]
 boundarySpecsFor DfxWasm =
   -- WASM canister probe: process/network none; a canister call needs a replica.
