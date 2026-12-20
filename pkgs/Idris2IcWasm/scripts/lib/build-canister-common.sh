@@ -19,8 +19,8 @@ ensure_mini_gmp() {
     fi
     echo "Preparing mini-gmp headers..."
     mkdir -p "$MINI_GMP"
-    _fetch_c_source https://gmplib.org/repo/gmp/raw-file/tip/mini-gmp/mini-gmp.c "$MINI_GMP/mini-gmp.c" || return 1
-    _fetch_c_source https://gmplib.org/repo/gmp/raw-file/tip/mini-gmp/mini-gmp.h "$MINI_GMP/mini-gmp.h" || return 1
+    _fetch_c_source https://raw.githubusercontent.com/gmp-mirror/gmp/4b3b66d3328e390af894b97e0438aed90c3305be/mini-gmp/mini-gmp.c "$MINI_GMP/mini-gmp.c" || return 1
+    _fetch_c_source https://raw.githubusercontent.com/gmp-mirror/gmp/4b3b66d3328e390af894b97e0438aed90c3305be/mini-gmp/mini-gmp.h "$MINI_GMP/mini-gmp.h" || return 1
     cat > "$MINI_GMP/gmp.h" << 'GMPEOF'
 #ifndef GMP_WRAPPER_H
 #define GMP_WRAPPER_H

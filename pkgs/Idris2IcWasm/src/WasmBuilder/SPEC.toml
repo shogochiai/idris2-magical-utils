@@ -38,7 +38,7 @@ invariant = "Runtime files come from the local fork (support/refc and support/c)
 [[spec]]
 id = "${prefix}_RT_002"
 title = "Download mini-gmp"
-invariant = "mini-gmp.c/h fetched from gmplib when not cached"
+invariant = "mini-gmp.c/h fetched from the gmp-mirror at a pinned commit when not cached"
 
 [[spec]]
 id = "${prefix}_RT_003"

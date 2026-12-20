@@ -1510,11 +1510,11 @@ prepareRefCRuntime = do
       haveC <- sourceComplete (miniGmp ++ "/mini-gmp.c")
       haveH <- sourceComplete (miniGmp ++ "/mini-gmp.h")
       okC <- if haveC then pure True else map (== 0) $ system $
-               "curl -fsSLo " ++ miniGmp ++ "/mini-gmp.c https://gmplib.org/repo/gmp/raw-file/tip/mini-gmp/mini-gmp.c"
+               "curl -fsSLo " ++ miniGmp ++ "/mini-gmp.c https://raw.githubusercontent.com/gmp-mirror/gmp/4b3b66d3328e390af894b97e0438aed90c3305be/mini-gmp/mini-gmp.c"
       okH <- if haveH then pure True else map (== 0) $ system $
-               "curl -fsSLo " ++ miniGmp ++ "/mini-gmp.h https://gmplib.org/repo/gmp/raw-file/tip/mini-gmp/mini-gmp.h"
+               "curl -fsSLo " ++ miniGmp ++ "/mini-gmp.h https://raw.githubusercontent.com/gmp-mirror/gmp/4b3b66d3328e390af894b97e0438aed90c3305be/mini-gmp/mini-gmp.h"
       if not (okC && okH)
-         then pure $ Left "Could not fetch mini-gmp (gmplib.org)"
+         then pure $ Left "Could not fetch mini-gmp (gmp-mirror at a pinned commit)"
          else do
            Right () <- writeFile (miniGmp ++ "/gmp.h") gmpWrapper
              | Left err => pure $ Left $ "Failed to write gmp.h: " ++ show err

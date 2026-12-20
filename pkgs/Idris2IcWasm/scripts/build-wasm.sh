@@ -56,8 +56,8 @@ if [ ! -f "$MINI_GMP/gmp.h" ] \
    || ! _c_source_complete "$MINI_GMP/mini-gmp.c" \
    || ! _c_source_complete "$MINI_GMP/mini-gmp.h"; then
     mkdir -p "$MINI_GMP"
-    _fetch_c_source https://gmplib.org/repo/gmp/raw-file/tip/mini-gmp/mini-gmp.c "$MINI_GMP/mini-gmp.c"
-    _fetch_c_source https://gmplib.org/repo/gmp/raw-file/tip/mini-gmp/mini-gmp.h "$MINI_GMP/mini-gmp.h"
+    _fetch_c_source https://raw.githubusercontent.com/gmp-mirror/gmp/4b3b66d3328e390af894b97e0438aed90c3305be/mini-gmp/mini-gmp.c "$MINI_GMP/mini-gmp.c"
+    _fetch_c_source https://raw.githubusercontent.com/gmp-mirror/gmp/4b3b66d3328e390af894b97e0438aed90c3305be/mini-gmp/mini-gmp.h "$MINI_GMP/mini-gmp.h"
     # Create gmp.h wrapper with mpz_inits/mpz_clears stubs (not in mini-gmp)
     cat > "$MINI_GMP/gmp.h" << 'GMPEOF'
 #ifndef GMP_WRAPPER_H
