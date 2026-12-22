@@ -891,7 +891,7 @@ test_REQ_COV_UNI_PERSIST_001 = do
     , isPrefixOf "TempPathRunnerChunk_" pn.rcModName
     , isInfixOf "! -name 'Temp*'" digest
     , isInfixOf "sha256sum t.ipkg src/R.idr" digest
-    , isInfixOf "IDRIS2_PACKAGE_PATH" digest
+    , isInfixOf "for p in $dirs" digest
     , isInfixOf "_app/$n.so" digest
     , reuseRuntimeExecutable p "abc" (Just "abc\n") True
     , not (reuseRuntimeExecutable p "abc" (Just "abd") True)
@@ -1293,13 +1293,24 @@ test_REQ_COV_PARTS_STORE_001_plan =
   let full : StorePlan -> Bool
       full (FullBuild _) = True
       full Incremental = False
+      p : String
+      p = "compiler a\npackage prelude-0.8.0 x\n"
+      unread : StorePlan
+      unread = FullBuild "the inputs outside the sources could not be read"
   in all id
-  [ storePlan "compiler a\npackage b\n" (Just "compiler a\npackage b") == Incremental
-  , storePlan "compiler a\npackage c\n" (Just "compiler a\npackage b") == FullBuild "changed outside the sources: package c"
-  , full (storePlan "compiler a\n" (Just "compiler a\npackage b"))
-  , full (storePlan "" (Just "compiler a"))
-  , full (storePlan "compiler a" Nothing)
-  , full (storePlan "compiler a" (Just "\n"))
+  [ storePlan (p ++ "package b\n") (Just (p ++ "package b")) == Incremental
+  , storePlan (p ++ "package c\n") (Just (p ++ "package b")) == FullBuild "changed outside the sources: package c"
+  , full (storePlan p (Just (p ++ "package b")))
+  , storePlan "" (Just "") == unread
+  , storePlan "compiler a\npackage b\n" (Just "compiler a\npackage b\n") == unread
+  , storePlan "package prelude-0.8.0 x\n" (Just "package prelude-0.8.0 x\n") == unread
+  , full (storePlan p Nothing)
+  , full (storePlan p (Just "\n"))
+  , keepAfterFailure 137 False True True
+  , keepAfterFailure 1 True False True
+  , not (keepAfterFailure 1 True True True)
+  , not (keepAfterFailure 1 False False True)
+  , not (keepAfterFailure 1 True False False)
   , storeRootFor (Just " /home/u/.luci/cov-store ") "luci" == Just "/home/u/.luci/cov-store/luci"
   , storeRootFor (Just "cov-store") "luci" == Nothing
   , storeRootFor (Just "/a/../b") "luci" == Nothing
@@ -1344,13 +1355,14 @@ test_REQ_COV_PARTS_STORE_001_disk = do
     | Left _ => pure False
   a1   <- absorbLog r True g
   cPar <- readFile (r ++ "/parts/C.parts")
-  same <- sh ("touch '" ++ w ++ "/src/A.idr'")
+  same <- sh ("touch '" ++ w ++ "/src/A.idr' '" ++ r ++ "/failed'")
   s2   <- sh (syncCmd (w ++ "/src") r)
   ch2  <- readFile (r ++ "/changed")
-  kept <- sh ("cd '" ++ r ++ "/ttc/1' && [ -f A.ttc ] && [ -f C.ttc ] && [ ! -e Stray.ttc ]")
+  kept <- sh ("cd '" ++ r ++ "/ttc/1' && [ -f A.ttc ] && [ -f C.ttc ] && [ ! -e Stray.ttc ] && [ -f '" ++ r ++ "/failed' ]")
   _    <- sh ("printf 'module A\\n-- changed\\n' > '" ++ w ++ "/src/A.idr'; touch -d '2020-01-01' '" ++ r ++ "/src/B.idr' '" ++ r ++ "/src/C.idr'")
   s3   <- sh (syncCmd (w ++ "/src") r)
   ch3  <- readFile (r ++ "/changed")
+  fail <- sh ("[ ! -e '" ++ r ++ "/failed' ]")
   _    <- writeFile (r ++ "/log") (hdr 1 "A" ++ entry "A.f" "ProcessSpawn" ++ hdr 2 "B" ++ entry "B.f" "Proc")
   a2   <- absorbLog r False g
   bOld <- readFile (r ++ "/parts/B.parts")
@@ -1372,10 +1384,61 @@ test_REQ_COV_PARTS_STORE_001_disk = do
     , same1 a1 ["A", "B", "C"] 4 [] []
     , textIs cPar (entry "C.f" "PureComputation" ++ entry "C.g" "PureComputation")
     , same, s2, textIs ch2 "", kept
-    , s3, textIs ch3 "A.idr\n"
+    , s3, textIs ch3 "A.idr\n", fail
     , same1 a2 ["A"] 2 ["A.f"] ["B", "C"]
     , textIs bOld (entry "B.f" "PureComputation"), drop, touc
     , s4, gone, lnk, unl ]
+
+||| REQ_COV_PARTS_STORE_001, on a real directory: what the store and the runtime
+||| executable depend on is read through a wrapper. The wrapper's text stays the same
+||| while the compiler behind it, or a package only that compiler knows about, is
+||| replaced; both have to be seen. A compiler that cannot be found is never "the same".
+covering
+test_REQ_COV_PARTS_STORE_001_inputs : IO Bool
+test_REQ_COV_PARTS_STORE_001_inputs = do
+  t <- time
+  let w = "/tmp/idris2-cov-parts-inputs-" ++ show t
+      sh : String -> IO Bool
+      sh c = map (== 0) (system c)
+      out : String -> IO String
+      out c = do
+        _ <- system ("cd '" ++ w ++ "'; export HOME='" ++ w ++ "' IDRIS2_PACKAGE_PATH=; ( " ++ c ++ " ) > out 2>/dev/null")
+        map (either (const "") id) (readFile (w ++ "/out"))
+      stamp : IO String
+      stamp = out (stampCmd (w ++ "/wrap") ["base"])
+      digest : IO String
+      digest = out (runtimeInputsDigestCmd "src" "t.ipkg" "src/R.idr" (w ++ "/wrap"))
+  made <- sh ("mkdir -p '" ++ w ++ "/src' '" ++ w ++ "/real/bin/idris2_app' '" ++ w ++ "/real/idris2-0.8.0/prelude-0.8.0' && cd '" ++ w
+              ++ "' && echo x > t.ipkg && echo r > src/R.idr && echo image > real/bin/idris2_app/idris2.so && echo a > real/idris2-0.8.0/prelude-0.8.0/A.ttc")
+  _    <- writeFile (w ++ "/real/bin/idris2") ("#!/bin/sh\n[ \"$1\" = --version ] && echo 'Idris 2, version 9'\n[ \"$1\" = --libdir ] && echo '" ++ w ++ "/real/idris2-0.8.0'\n"
+                                                   ++ "[ \"$1\" = --paths ] && echo '+ Package Search Paths   :: [" ++ w ++ "/real/idris2-0.8.0, " ++ w ++ "/none]'\ntrue\n")
+  _    <- writeFile (w ++ "/wrap") ("#!/bin/sh\nexec '" ++ w ++ "/real/bin/idris2' \"$@\"\n")
+  exe  <- sh ("chmod +x '" ++ w ++ "/wrap' '" ++ w ++ "/real/bin/idris2'")
+  s1   <- stamp
+  s2   <- stamp
+  d1   <- digest
+  d2   <- digest
+  _    <- sh ("echo b > '" ++ w ++ "/real/idris2-0.8.0/prelude-0.8.0/A.ttc'")
+  s3   <- stamp
+  d3   <- digest
+  _    <- sh ("echo other > '" ++ w ++ "/real/bin/idris2_app/idris2.so'")
+  s4   <- stamp
+  d4   <- digest
+  _    <- sh ("rm '" ++ w ++ "/real/bin/idris2_app/idris2.so'")
+  s5   <- stamp
+  d5   <- digest
+  _    <- system ("rm -rf '" ++ w ++ "'")
+  let named : StorePlan -> String -> Bool
+      named (FullBuild why) p = isInfixOf p why
+      named Incremental _ = False
+  pure $ all id
+    [ made, exe
+    , isInfixOf "compiler Idris 2, version 9 " s1
+    , storePlan s2 (Just s1) == Incremental
+    , named (storePlan s3 (Just s1)) "package prelude-0.8.0"
+    , named (storePlan s4 (Just s3)) "compiler Idris 2, version 9"
+    , named (storePlan s5 (Just s5)) "could not be read"
+    , trim d1 /= "", d1 == d2, d3 /= d1, d4 /= d3, trim d4 /= "", trim d5 == "" ]
 
 ||| REQ_COV_PARTS_STORE_001: one measurement at a time. The process that holds it may
 ||| take it again; a dead owner does not keep it; a compile left behind does.
@@ -1390,21 +1453,26 @@ test_REQ_COV_PARTS_STORE_001_lock = do
   other  <- system ("cat > '" ++ r ++ "/try.sh' <<'EOF'\n" ++ lockCmd r ++ "\nEOF\nsh '" ++ r ++ "/try.sh' >/dev/null; exit $?")
   _      <- system ("echo '1 1' > '" ++ r ++ "/lock/owner'")
   dead   <- system (lockCmd r ++ " >/dev/null")
+  -- a dead owner again, and eight processes that all want to replace it: one may
+  _      <- system ("echo '1 1' > '" ++ r ++ "/lock/owner'; rm -f '" ++ r ++ "/won'; for i in 1 2 3 4 5 6 7 8; do "
+                    ++ "sh -c \"sh '" ++ r ++ "/try.sh' >/dev/null && echo x >> '" ++ r ++ "/won'; sleep 1\" & done; wait")
+  won    <- map (either (const 0) (length . lines)) (readFile (r ++ "/won"))
   freed  <- system (unlockCmd r)
   held   <- system ("(flock -n 9; exec sleep 3) 9> '" ++ r ++ "/build.lock' >/dev/null 2>&1 & sleep 0.5; true")
   orphan <- system (lockCmd r ++ " >/dev/null")
   _      <- system ("rm -rf '" ++ r ++ "'")
-  pure (first == 0 && again == 0 && other == 1 && dead == 0 && freed == 0 && held == 0 && orphan == 1)
+  pure (first == 0 && again == 0 && other == 1 && dead == 0 && won == 1 && freed == 0 && held == 0 && orphan == 1)
 
 covering
 test_REQ_COV_PARTS_STORE_001 : IO Bool
 test_REQ_COV_PARTS_STORE_001 = do
   disk <- test_REQ_COV_PARTS_STORE_001_disk
   lock <- test_REQ_COV_PARTS_STORE_001_lock
+  inputs <- test_REQ_COV_PARTS_STORE_001_inputs
   let named : List (String, Bool)
       named = [ ("log", test_REQ_COV_PARTS_STORE_001_log), ("boundary", test_REQ_COV_PARTS_STORE_001_boundary)
               , ("order", test_REQ_COV_PARTS_STORE_001_order), ("plan", test_REQ_COV_PARTS_STORE_001_plan)
-              , ("disk", disk), ("lock", lock) ]
+              , ("disk", disk), ("lock", lock), ("inputs", inputs) ]
   traverse_ (\(n, ok) => if ok then pure () else putStrLn ("    parts store: " ++ n ++ " is wrong")) named
   pure (all snd named)
 

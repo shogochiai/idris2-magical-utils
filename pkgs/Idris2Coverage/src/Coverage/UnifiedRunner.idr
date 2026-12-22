@@ -22,6 +22,7 @@ import System.File
 import System.Directory
 import Data.List
 import Data.List1
+import Data.Either
 import Data.Maybe
 import Data.String
 
@@ -141,8 +142,11 @@ withResolverSummary log = maybe log (\s => s ++ "\n" ++ log) (resolverSummary lo
 
 ||| Build an ipkg, preferring direct Idris2 and falling back to pack.
 ||| Returns captured failure logs so downstream callers can surface the real cause.
-buildIpkgWithClean : Bool -> String -> String -> IO (Either String ())
-buildIpkgWithClean cleanFirst projectDir ipkgName = do
+||| `heldBy`: a lock file the compiler process itself holds while it runs, for a build
+||| that writes into something shared: if the caller dies, the compile left behind
+||| still keeps others out.
+buildIpkgHolding : (heldBy : Maybe String) -> (cleanFirst : Bool) -> String -> String -> IO (Either String ())
+buildIpkgHolding heldBy cleanFirst projectDir ipkgName = do
   idris2Override <- resolveIdris2Override
   absProjectDir <- toAbsolutePath projectDir
   let directLog = absProjectDir ++ "/.idris2-coverage-build-direct.log"
@@ -161,7 +165,8 @@ buildIpkgWithClean cleanFirst projectDir ipkgName = do
        pure ()
   let directCmd = appPrelude
                ++ " && cd " ++ absProjectDir
-               ++ " && \"$APP\" --build " ++ ipkgName ++ " > " ++ directLog ++ " 2>&1"
+               ++ " && " ++ maybe "" (\l => "flock -n '" ++ l ++ "' ") heldBy
+               ++ "\"$APP\" --build " ++ ipkgName ++ " > " ++ directLog ++ " 2>&1"
   putStrLn "    Running direct path coverage build..."
   directExit <- system directCmd
   putStrLn $ "    Direct path coverage build exit: " ++ show directExit
@@ -196,6 +201,9 @@ buildIpkgWithClean cleanFirst projectDir ipkgName = do
                 pure $ Left $
                   "direct idris2 build failed: " ++ directSummary ++ "\n"
                   ++ "pack fallback failed: " ++ packSummary
+
+buildIpkgWithClean : Bool -> String -> String -> IO (Either String ())
+buildIpkgWithClean = buildIpkgHolding Nothing
 
 buildIpkg : String -> String -> IO (Either String ())
 buildIpkg = buildIpkgWithClean False
@@ -1686,7 +1694,8 @@ staticUniverseFromStore root ipkgPath buildDir hitsPath = do
   compiler <- resolveIdris2Override
   let pkgName = "temp-static-store-" ++ uid
   let tempIpkg = projectDir ++ "/" ++ pkgName ++ ".ipkg"
-  _ <- system ("mkdir -p '" ++ root ++ "'; ( " ++ stampCmd (fromMaybe "idris2" compiler) depends
+  -- the prelude of the build itself: the same compiler with the same package path
+  _ <- system ("mkdir -p '" ++ root ++ "'; ( " ++ buildPrelude compiler ++ "; " ++ stampCmd "\"$APP\"" depends
                ++ " ) > '" ++ root ++ "/stamp.now' 2>/dev/null")
   now <- map (either (const "") id) (readFile (root ++ "/stamp.now"))
   stored <- map (either (const Nothing) Just) (readFile (root ++ "/stamp"))
@@ -1750,6 +1759,8 @@ staticUniverseFromStore root ipkgPath buildDir hitsPath = do
         | rc => pure (StoreUnusable ("the log could not be prepared, rc=" ++ show rc))
       rc <- system (storeBuildCmd (buildPrelude compiler) absDir ipkgName root)
       tailOut <- logTail
+      errorRc <- system ("grep -aq '^Error: ' '" ++ root ++ "/log'")
+      failedBefore <- exists (root ++ "/failed")
       Right graph <- readImportGraph root
         | Left err => pure (StoreUnusable err)
       r <- absorbLog root (rc == 0) graph
@@ -1760,14 +1771,20 @@ staticUniverseFromStore root ipkgPath buildDir hitsPath = do
           if rc /= 0
              then case plan of
                     Incremental =>
-                      if rc == 137
-                         then pure (StoreBuildFailed "the build was killed (rc=137, likely out of memory); what it compiled is kept")
+                      if keepAfterFailure rc (errorRc == 0) failedBefore (isRight (orderAgrees order a.built))
+                         then do
+                           when (rc /= 137) $ ignore (system ("touch '" ++ root ++ "/failed'"))
+                           pure (StoreBuildFailed
+                             ((if rc == 137 then "the build was killed (rc=137, likely out of memory)"
+                                            else "the build ended with rc=" ++ show rc)
+                              ++ "; the " ++ show (length a.built) ++ " modules it compiled are kept" ++ tailOut))
                          else again compiler absDir ipkgName listed src now plan ("the build ended with rc=" ++ show rc)
                     FullBuild _ => pure (StoreBuildFailed ("the build ended with rc=" ++ show rc ++ " after "
                                       ++ show (length a.built) ++ " of " ++ show (length order) ++ " modules" ++ tailOut))
           else case orderAgrees order a.built of
             Left err => again compiler absDir ipkgName listed src now plan err
             Right () => do
+              removeFileIfExists (root ++ "/failed")
               say ("round " ++ show n ++ ": compiled " ++ show (length a.built) ++ " of " ++ show (length order)
                    ++ " modules, " ++ show a.entries ++ " function entries"
                    ++ (if null a.touched then ""
@@ -1961,7 +1978,10 @@ openPartsStore ipkgPath = do
       reason <- map (either (const "") trim) (readFile why)
       removeFileIfExists why
       if rc == 0
-         then pure (Just (MkPartsStoreUse root d hits))
+         then do
+           -- the mark of an earlier measurement says nothing about this one
+           removeFileIfExists (root ++ "/complete")
+           pure (Just (MkPartsStoreUse root d hits))
          else do
            putStrLn ("    [parts-store] not used (" ++ (if reason == "" then "rc=" ++ show rc else reason) ++ "): " ++ root)
            pure Nothing
@@ -3089,21 +3109,20 @@ runtimeChunkNames (PersistentRuntimeDir d) absDir _ idx =
 ||| compiled from: every `.idr` under the sourcedir except generated `Temp*`
 ||| modules (the runner imports the tests, which reach the whole package), the
 ||| runner source and the ipkg, the compiler's own `.so` (the launcher script is
-||| byte-identical across builds), and the CONTENT of every installed library
-||| `.ttc` the build can resolve (~/.idris2 and IDRIS2_PACKAGE_PATH). Prints ""
-||| on any failure, which never matches a stored digest.
+||| byte-identical across builds, and so is a wrapper: compilerIdentityCmd), and the
+||| CONTENT of every installed library `.ttc` in the directories the compiler says it
+||| searches. Prints "" on any failure, which never matches a stored digest.
 export
 runtimeInputsDigestCmd : (sourcedir, ipkgName, runnerIdr, compiler : String) -> String
 runtimeInputsDigestCmd sourcedir ipkg runner compiler =
-  "set -o pipefail 2>/dev/null; { "
+  "set -o pipefail 2>/dev/null; d=\"$( { "
     ++ "find -H " ++ sourcedir ++ " -name '*.idr' ! -name 'Temp*' -print0 | sort -z | xargs -0 sha256sum && "
     ++ "sha256sum " ++ ipkg ++ " " ++ runner ++ " && "
-    ++ "b=\"$(command -v " ++ compiler ++ " || echo " ++ compiler ++ ")\" && "
-    ++ "r=\"$(readlink -f \"$b\")\" && n=\"$(basename \"$r\")\" && "
-    ++ "if [ -f \"$(dirname \"$r\")/${n}_app/$n.so\" ]; then sha256sum \"$(dirname \"$r\")/${n}_app/$n.so\"; else sha256sum \"$r\"; fi && "
-    ++ "for p in \"$HOME/.idris2/idris2-0.8.0\" $(printf %s \"${IDRIS2_PACKAGE_PATH:-}\" | tr ':' ' '); do "
-    ++ "[ -d \"$p\" ] && find \"$p\" -name '*.ttc' -print0 | sort -z | xargs -0 sha256sum; done; "
-    ++ "} | sha256sum | cut -d' ' -f1"
+    ++ "{ " ++ compilerIdentityCmd compiler ++ "[ -n \"$so\" ]; } && "
+    ++ "printf '%s\\n' \"$v\" && sha256sum \"$so\" && "
+    ++ "for p in $dirs; do "
+    ++ "[ -d \"$p\" ] || continue; find \"$p\" -name '*.ttc' -print0 | sort -z | xargs -0 sha256sum || exit 1; done; "
+    ++ "} | sha256sum | cut -d' ' -f1)\" && echo \"$d\""
 
 ||| Reuse the executable only in a persistent dir, only when the inputs digest
 ||| was computed (non-empty), equals the one stored beside the exe when it was
@@ -3131,18 +3150,18 @@ writeFileIfDifferent path content = do
 ||| per-chunk and removed by the caller; the project's real build/ is never
 ||| touched. Returns [] on a chunk that fails to produce hits (the denominator
 ||| stays real via the static path; a hit-less chunk just contributes no hits).
-||| `keepRunner`: the sourcedir is the store's mirror, so the runner module stays there
-||| and is written only when its text differs (its file time is what makes the compiler
-||| compile it again).
+||| `mirrorOf`: the sourcedir is the mirror of this parts store, so the runner module
+||| stays there and is written only when its text differs (its file time is what makes
+||| the compiler compile it again), and the compile holds the store's build lock.
 runRuntimePathHitsChunk : (projectDir : String)
                        -> (sourcedir : String)
                        -> (projectDepends : List String)
                        -> (packTomlContent : String)
                        -> (chunkTestModules : List String)
                        -> (idx : Nat)
-                       -> (keepRunner : Bool)
+                       -> (mirrorOf : Maybe String)
                        -> IO (List PathRuntimeHit)
-runRuntimePathHitsChunk projectDir sourcedir projectDepends packTomlContent chunkTestModules idx keepRunner = do
+runRuntimePathHitsChunk projectDir sourcedir projectDepends packTomlContent chunkTestModules idx mirrorOf = do
   uid <- getUniqueId
   absProjectDir <- toAbsolutePath projectDir
   envBuildDir <- getEnv "IDRIS2COV_RUNTIME_BUILD_DIR"
@@ -3169,7 +3188,7 @@ runRuntimePathHitsChunk projectDir sourcedir projectDepends packTomlContent chun
 
   let cleanup : IO ()
       cleanup = do
-        when (not keepRunner) $ removeFileIfExists tempIdrPath
+        when (isNothing mirrorOf) $ removeFileIfExists tempIdrPath
         removeFileIfExists tempIpkgPath
         _ <- system $ "cd " ++ projectDir ++ " && " ++ runtimeBuildDirCleanup rbd
         removeFileIfExists dumppathsPath
@@ -3202,10 +3221,11 @@ runRuntimePathHitsChunk projectDir sourcedir projectDepends packTomlContent chun
   -- program (runtimeInputsDigestCmd), so a reuse is the same program.
   inputsNow <- case rbd of
     PersistentRuntimeDir _ => do
-      compiler <- map (fromMaybe "idris2") resolveIdris2Override
+      compiler <- resolveIdris2Override
       let digestOut = "/tmp/idris2cov-inputs-" ++ uid ++ ".txt"
       _ <- system ("cd " ++ projectDir ++ " && ( "
-                   ++ runtimeInputsDigestCmd sourcedir tempIpkgName (sourcedir ++ "/" ++ tempModName ++ ".idr") compiler
+                   ++ buildPrelude compiler ++ "; "
+                   ++ runtimeInputsDigestCmd sourcedir tempIpkgName (sourcedir ++ "/" ++ tempModName ++ ".idr") "\"$APP\""
                    ++ " ) > " ++ digestOut ++ " 2>/dev/null")
       r <- readFile digestOut
       removeFileIfExists digestOut
@@ -3239,7 +3259,7 @@ runRuntimePathHitsChunk projectDir sourcedir projectDepends packTomlContent chun
                        rcx <- system ("chmod +x '" ++ chezWrapperPath ++ "'")
                        pure (either (const False) (const True) w && rcx == 0)
                    when wrapped $ ignore (setEnv "CHEZ" chezWrapperPath True)
-                   r <- buildIpkgWithClean False projectDir tempIpkgName
+                   r <- buildIpkgHolding (map (++ "/build.lock") mirrorOf) False projectDir tempIpkgName
                    when wrapped $ case callerChez of
                      Just v => ignore (setEnv "CHEZ" v True)
                      Nothing => ignore (unsetEnv "CHEZ")
@@ -3290,16 +3310,16 @@ runRuntimePathHitsChunks : (projectDir : String)
                         -> (sourcedir : String)
                         -> (projectDepends : List String)
                         -> (packTomlContent : String)
-                        -> (keepRunner : Bool)
+                        -> (mirrorOf : Maybe String)
                         -> (chunks : List (List String))
                         -> (idx : Nat)
                         -> (acc : List PathRuntimeHit)
                         -> IO (List PathRuntimeHit)
 runRuntimePathHitsChunks _ _ _ _ _ [] _ acc = pure acc
-runRuntimePathHitsChunks projectDir sourcedir deps packTomlContent keepRunner (mods :: rest) idx acc = do
+runRuntimePathHitsChunks projectDir sourcedir deps packTomlContent mirrorOf (mods :: rest) idx acc = do
   putStrLn $ "    Runtime path-hits chunk " ++ show idx ++ " (" ++ show (length mods) ++ " test modules)..."
-  hits <- runRuntimePathHitsChunk projectDir sourcedir deps packTomlContent mods idx keepRunner
-  runRuntimePathHitsChunks projectDir sourcedir deps packTomlContent keepRunner rest (idx + 1) (hits ++ acc)
+  hits <- runRuntimePathHitsChunk projectDir sourcedir deps packTomlContent mods idx mirrorOf
+  runRuntimePathHitsChunks projectDir sourcedir deps packTomlContent mirrorOf rest (idx + 1) (hits ++ acc)
 
 ||| Build and run test modules with forked Idris2 path instrumentation enabled.
 ||| Returns static dumppaths JSON plus runtime path hits from the executed test binary.
@@ -3361,13 +3381,14 @@ runTestsWithPathCoverageArtifacts projectDir projectModules testModules timeout 
           -- Numerator: runtime path hits, collected one test-module chunk per
           -- process so peak memory stays bounded.
           let chunks = chunkList runtimeChunkSize testModules
-          mirror <- case store of
+          mirror : Maybe (String, String) <- case store of
             Nothing => pure Nothing
             Just u => do
               complete <- exists (u.storeRoot ++ "/complete")
-              pure (if complete then Just (u.buildDir ++ "/src") else Nothing)
-          hits <- runRuntimePathHitsChunks projectDir (fromMaybe sourcedir mirror) projectDepends packTomlContent
-                                           (isJust mirror) chunks 0 []
+              linked <- exists (projectDir ++ "/" ++ u.buildDir ++ "/src")
+              pure (if complete && linked then Just (u.buildDir ++ "/src", u.storeRoot) else Nothing)
+          hits <- runRuntimePathHitsChunks projectDir (maybe sourcedir fst mirror) projectDepends packTomlContent
+                                           (map snd mirror) chunks 0 []
           closePartsStore store
           pure $ Right (denomJson, hits)
 

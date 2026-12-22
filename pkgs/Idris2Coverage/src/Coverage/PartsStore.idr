@@ -268,23 +268,39 @@ Eq StorePlan where
 
 ||| Everything outside the sources that an entry or a TTC depends on, one line each
 ||| (compiler image, dependencies, every installed package). No difference:
-||| incremental. Any difference, or nothing stored, or an empty stamp (it could not
-||| be computed): everything is built again, and the first differing line is named.
+||| incremental. Any difference, or nothing stored, or a stamp that names no compiler
+||| or no prelude (it could not be computed): everything is built again, and the first
+||| differing line is named.
 export
 total
 storePlan : (now : String) -> (stored : Maybe String) -> StorePlan
 storePlan now stored =
   let clean : String -> List String
       clean s = filter (/= "") (map trim (lines s))
-      nowL = clean now in
-  case (nowL, map clean stored) of
-    ([], _) => FullBuild "the inputs outside the sources could not be read"
+      nowL = clean now
+      has : String -> Bool
+      has p = any (isPrefixOf p) nowL in
+  if not (has "compiler " && has "package prelude")
+     then FullBuild "the inputs outside the sources could not be read"
+  else case (nowL, map clean stored) of
     (_, Nothing) => FullBuild "the store is new"
     (_, Just []) => FullBuild "the store is new"
     (ls, Just old) =>
       if ls == old then Incremental
       else FullBuild ("changed outside the sources: "
                       ++ fromMaybe "an entry is gone" (find (\l => not (elem l old)) ls))
+
+||| May the store stay as it is after an incremental build ended with `rc`? Yes when
+||| the compiler was killed, and when it reported an error in a source for the first
+||| time over these sources: starting from nothing would compile the whole package only
+||| to print the same error. The same sources failing a second time may be the store's
+||| fault, as may a failure without a compile error or in an unexpected order: those
+||| start from nothing.
+export
+total
+keepAfterFailure : (rc : Int) -> (compileError, failedBefore, orderOk : Bool) -> Bool
+keepAfterFailure rc compileError failedBefore orderOk =
+  orderOk && (rc == 137 || (compileError && not failedBefore))
 
 ||| Where the store is. IDRIS2COV_PARTS_STORE must be an absolute path of plain
 ||| characters; anything else means no store (a slow run, never a write elsewhere).
@@ -310,7 +326,9 @@ storeRootFor envValue pkgKey =
 ||| so the shell's parent is the measuring process). rc 0: taken; 1: another live
 ||| process has it; 3: this machine lacks a tool or /proc. The owner is named by pid
 ||| AND start time, so a pid used again by another process does not keep the store
-||| locked; an orphaned compile that still holds the build lock does.
+||| locked; an orphaned compile that still holds the build lock does. Reading the owner,
+||| removing a dead one and writing the new one happen under one flock: without it, two
+||| processes that both saw a dead owner could each remove the other's fresh lock.
 export
 total
 lockCmd : (root : String) -> String
@@ -319,33 +337,51 @@ lockCmd root =
     ++ "st() { sed 's/.*) //' \"/proc/$1/stat\" 2>/dev/null | cut -d' ' -f20; }; "
     ++ "me=\"$PPID $(st $PPID)\"; [ -n \"$(st $PPID)\" ] || { echo 'no /proc'; exit 3; }; "
     ++ "mkdir -p '" ++ root ++ "' || exit 4; L='" ++ root ++ "/lock'; "
+    ++ "exec 8> '" ++ root ++ "/lock.guard' && flock -w 30 8 || { echo 'the lock guard is busy'; exit 1; }; "
     ++ "if ! mkdir \"$L\" 2>/dev/null; then read -r p t < \"$L/owner\" 2>/dev/null || true; "
     ++ "if [ -n \"$p\" ] && [ \"$p $t\" != \"$me\" ] && [ \"$(st \"$p\")\" = \"$t\" ]; then echo \"process $p has it\"; exit 1; fi; "
     ++ "rm -rf \"$L\"; mkdir \"$L\" 2>/dev/null || { echo 'taken meanwhile'; exit 1; }; fi; "
     ++ "echo \"$me\" > \"$L/owner\"; "
-    ++ "flock -n '" ++ root ++ "/build.lock' true || { rm -rf \"$L\"; echo 'a compile still runs in it'; exit 1; }"
+    ++ "flock -n '" ++ root ++ "/build.lock' true 8>&- || { rm -rf \"$L\"; echo 'a compile still runs in it'; exit 1; }"
 
 export
 total
 unlockCmd : (root : String) -> String
 unlockCmd root = "rm -rf '" ++ root ++ "/lock'"
 
-||| One line per input outside the sources. Package directories are named by their
-||| last path parts and digested by content, so the same install at another path is
-||| the same input.
+||| Find what the compiler really is: `$v` its version (it names the commit), `$so` its
+||| image, `$dirs` the directories it searches for packages, in its order. The command
+||| given is usually a wrapper of a few lines that starts a compiler elsewhere (the
+||| installer's `idris2-fork`, a source tree's shim, pack's launcher): its own text does
+||| not change when that compiler is replaced, and it may set the package path itself.
+||| So the compiler is asked. An empty `$so` means one of the three is not known.
+export
+total
+compilerIdentityCmd : (compiler : String) -> String
+compilerIdentityCmd compiler =
+  "b=\"$(command -v " ++ compiler ++ " || echo " ++ compiler ++ ")\"; "
+    ++ "r=\"$(readlink -f \"$b\")\"; n=\"$(basename \"$r\")\"; "
+    ++ "v=\"$(\"$b\" --version 2>/dev/null | head -1)\"; "
+    ++ "dirs=\"$(\"$b\" --paths 2>/dev/null | sed -n 's/^+ Package Search Paths *:: *\\[\\(.*\\)\\] *$/\\1/p' | tr -d '\"' | tr ',' ' ')\"; "
+    ++ "so=\"$(dirname \"$r\")/${n}_app/$n.so\"; "
+    ++ "[ -f \"$so\" ] || so=\"$(dirname \"$(\"$b\" --libdir 2>/dev/null | head -1)\")/bin/idris2_app/idris2.so\"; "
+    ++ "[ -f \"$so\" ] && [ -n \"$v\" ] && [ -n \"$dirs\" ] || so=''; "
+
+||| One line per input outside the sources. A package is named by its place in the
+||| search order and its last path part and digested by content, so the same install at
+||| another path is the same input and another copy found first is not. A package that
+||| cannot be read gives a line that is never the same twice, and a compiler that
+||| cannot be found gives no line: both end in a full build.
 export
 total
 stampCmd : (compiler : String) -> (depends : List String) -> String
 stampCmd compiler depends =
-  "set -o pipefail 2>/dev/null; echo 'store-format 1'; echo 'depends " ++ joinBy "," depends ++ "'; "
-    ++ "b=\"$(command -v " ++ compiler ++ " || echo " ++ compiler ++ ")\"; "
-    ++ "r=\"$(readlink -f \"$b\")\"; n=\"$(basename \"$r\")\"; "
-    ++ "if [ -f \"$(dirname \"$r\")/${n}_app/$n.so\" ]; then echo \"compiler $(sha256sum < \"$(dirname \"$r\")/${n}_app/$n.so\")\"; "
-    ++ "else echo \"compiler $(sha256sum < \"$r\")\"; fi; "
-    ++ "for p in \"$HOME/.idris2/idris2-0.8.0\" $(printf %s \"${IDRIS2_PACKAGE_PATH:-}\" | tr ':' ' '); do "
-    ++ "[ -d \"$p\" ] || continue; for q in \"$p\"/*/; do [ -d \"$q\" ] || continue; "
-    ++ "echo \"package $(basename \"$q\") $(cd \"$q\" && find . -name '*.ttc' -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum)\"; "
-    ++ "done; done | LC_ALL=C sort -u"
+  "set -o pipefail 2>/dev/null; echo 'store-format 2'; echo 'depends " ++ joinBy "," depends ++ "'; "
+    ++ compilerIdentityCmd compiler
+    ++ "[ -n \"$so\" ] && echo \"compiler $v $(sha256sum < \"$so\")\"; "
+    ++ "i=0; for p in $dirs; do [ -d \"$p\" ] || continue; i=$((i+1)); for q in \"$p\"/*/; do [ -d \"$q\" ] || continue; "
+    ++ "echo \"package $(basename \"$q\") $i $( (cd \"$q\" && find . -name '*.ttc' -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum) || echo \"unreadable $$ $(date +%s)\")\"; "
+    ++ "done; done"
 
 ||| Empty the store except its lock.
 export
@@ -353,7 +389,7 @@ total
 emptyCmd : (root : String) -> String
 emptyCmd root =
   "R='" ++ root ++ "'; chmod -R u+w \"$R/iso\" 2>/dev/null; "
-    ++ "rm -rf \"$R/ttc\" \"$R/parts\" \"$R/new\" \"$R/iso\" \"$R/stamp\" \"$R/complete\" \"$R/log\" \"$R/foreign\"; "
+    ++ "rm -rf \"$R/ttc\" \"$R/parts\" \"$R/new\" \"$R/iso\" \"$R/stamp\" \"$R/complete\" \"$R/log\" \"$R/foreign\" \"$R/failed\"; "
     ++ "mkdir -p \"$R/src\" \"$R/ttc\" \"$R/parts\""
 
 ||| Generated runners are not sources of the package.
@@ -365,7 +401,8 @@ listSources =
 ||| Bring the mirror to the content of `sourceDir`: copy what differs (new file time),
 ||| remove what is gone together with its TTC and entries. `changed` and `removed` list
 ||| this step; `foreign` collects modules whose foreign declarations changed until a
-||| build has dealt with them. A TTC without entries is dropped, so that module is
+||| build has dealt with them. `failed` (the last build ended in a compile error) goes
+||| as soon as a source differs. A TTC without entries is dropped, so that module is
 ||| compiled again: entries and TTCs are only ever trusted in pairs.
 export
 total
@@ -384,6 +421,7 @@ syncCmd sourceDir root =
     ++ "then echo \"$f\" >> \"$R/foreign\"; fi; "
     ++ "mkdir -p \"$(dirname \"$R/src/$f\")\"; cp \"$SRC/$f\" \"$R/copy.tmp\"; mv -f \"$R/copy.tmp\" \"$R/src/$f\"; "
     ++ "echo \"$f\" >> \"$R/changed\"; fi; done < \"$R/now\"; "
+    ++ "if [ -s \"$R/changed\" ] || [ -s \"$R/removed\" ]; then rm -f \"$R/failed\"; fi; "
     ++ "for d in \"$R\"/ttc/*/; do [ -d \"$d\" ] || continue; (cd \"$d\" && find . -name '*.ttc' -type f ! -name 'TempPathRunner*' | sed 's|^[.]/||') "
     ++ "| while IFS= read -r t; do b=\"${t%.ttc}\"; m=\"$(printf %s \"$b\" | tr / .)\"; "
     ++ "[ -f \"$R/parts/$m.parts\" ] || rm -f \"$d$b.ttc\" \"$d$b.ttm\"; done; done"
