@@ -1660,7 +1660,12 @@ runStaticDumppathsJsonParts ipkgPath = do
        uid <- getUniqueId
        idris2Override <- resolveIdris2Override
        absProjectDir <- toAbsolutePath projectDir
-       let tempBuildDir = ".idris2-static-dumppaths-build-" ++ uid
+       oneCompileE <- getEnv "IDRIS2COV_ONE_COMPILE"
+       runtimeDirE <- getEnv "IDRIS2COV_RUNTIME_BUILD_DIR"
+       let plan = partsBuildPlan oneCompileE runtimeDirE
+                    (".idris2-static-dumppaths-build-" ++ uid)
+                    ("/tmp/idris2_static_dumppaths_" ++ uid ++ ".hits")
+       let tempBuildDir = partsBuildDir plan
        let tempPkgName = "temp-static-dumppaths-" ++ uid
        let tempIpkgName = tempPkgName ++ ".ipkg"
        let tempIpkgPath = projectDir ++ "/" ++ tempIpkgName
@@ -1673,14 +1678,28 @@ runStaticDumppathsJsonParts ipkgPath = do
              removeFileIfExistsSafe partsPath
              removeFileIfExistsSafe dumppathsPath
              removeFileIfExistsSafe logPath
+             removeFileIfExistsSafe ("/tmp/idris2_static_dumppaths_" ++ uid ++ ".hits")
+             when (partsBuildDirRemovedAfter plan) $ do
+               _ <- system $ "cd " ++ absProjectDir ++ " && rm -rf " ++ tempBuildDir
+               pure ()
+       -- REQ_COV_ONE_COMPILE_001: a failed shared build must not leave half a dir
+       -- of TTCs for the runtime chunk to trust.
+       let dropShared : IO ()
+           dropShared = when (not (partsBuildDirRemovedAfter plan)) $ do
              _ <- system $ "cd " ++ absProjectDir ++ " && rm -rf " ++ tempBuildDir
              pure ()
        Right () <- writeFile tempIpkgPath
-                     (staticPartsIpkg tempPkgName tempBuildDir (parseIpkgSourcedir ipkgContent)
+                     (staticPartsIpkgWith (partsBuildOpts plan) tempPkgName tempBuildDir
+                                      (parseIpkgSourcedir ipkgContent)
                                       (parseIpkgDepends ipkgContent) projectModules)
          | Left err => pure $ Left $ "Static parts: could not write " ++ tempIpkgPath ++ ": " ++ show err
        putStrLn $ "    Static path obligations from one library build (" ++ show (length projectModules)
-               ++ " modules, own build dir, no executable stage)..."
+               ++ " modules, "
+               ++ (case plan of
+                     OwnDir _ => "own build dir"
+                     SharedWithRuntime d _ => "ONE compile shared with the runtime build dir " ++ d
+                                              ++ " (emptied first, hit-recording on)")
+               ++ ", no executable stage)..."
        let cmd = buildPrelude idris2Override
               ++ " && cd " ++ absProjectDir
               ++ " && rm -rf " ++ tempBuildDir
@@ -1694,6 +1713,7 @@ runStaticDumppathsJsonParts ipkgPath = do
        case partsBuildComplete rc (length projectModules) (modulesBuilt buildLog) of
          Left err => do
            cleanup
+           dropShared
            pure $ Left $ "Static parts: " ++ err
                       ++ (if null (trim logTail) then "" else "\nBuild log tail:\n" ++ logTail)
          Right () => do
@@ -2723,15 +2743,6 @@ runtimeChunkSize = 8
 ||| why `build` itself is refused.
 public export
 data RuntimeBuildDir = PersistentRuntimeDir String | EphemeralRuntimeDir String
-
-||| A name that is safe to splice into an ipkg `builddir` and a shell command, and
-||| that cannot reach outside the project: non-empty, only [A-Za-z0-9._-], not `.`,
-||| `..`, or anything containing `..`, and not the plain build dir `build`.
-export
-persistentRuntimeDirOk : String -> Bool
-persistentRuntimeDirOk d =
-  d /= "" && d /= "." && d /= "build" && not (isInfixOf ".." d)
-    && all (\c => isAlphaNum c || c == '.' || c == '_' || c == '-') (unpack d)
 
 ||| REQ_COV_UNI_PERSIST_001. An unset or blank value is the old behaviour; a value
 ||| that is not a safe name is ALSO the old behaviour, and the caller says so — a

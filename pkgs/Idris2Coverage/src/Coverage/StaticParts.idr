@@ -145,6 +145,83 @@ staticPartsIpkg pkgName builddir sourcedir depends modules =
     , "modules = " ++ joinBy ", " modules
     ]
 
+||| `staticPartsIpkg` with an `opts` line. REQ_COV_ONE_COMPILE_001 gives the library
+||| build the hit-recording option, so the TTCs it writes are the instrumented ones
+||| the runtime build needs.
+export
+staticPartsIpkgWith : (opts : Maybe String) -> (pkgName : String) -> (builddir : String)
+                   -> (sourcedir : String) -> (depends : List String) -> (modules : List String) -> String
+staticPartsIpkgWith Nothing pkgName builddir sourcedir depends modules =
+  staticPartsIpkg pkgName builddir sourcedir depends modules
+staticPartsIpkgWith (Just o) pkgName builddir sourcedir depends modules =
+  staticPartsIpkg pkgName builddir sourcedir depends modules ++ "opts = \"" ++ o ++ "\"\n"
+
+||| A name that is safe to splice into an ipkg `builddir` and a shell command, and
+||| that cannot reach outside the project: non-empty, only [A-Za-z0-9._-], not `.`,
+||| `..`, or anything containing `..`, and not the plain build dir `build`.
+export
+persistentRuntimeDirOk : String -> Bool
+persistentRuntimeDirOk d =
+  d /= "" && d /= "." && d /= "build" && not (isInfixOf ".." d)
+    && all (\c => isAlphaNum c || c == '.' || c == '_' || c == '-') (unpack d)
+
+||| REQ_COV_ONE_COMPILE_001: where the library build of the static universe happens.
+|||
+||| Measured 2026-12-21 on luci pkgs/Luci (5d7f163c, 4 cores): the package was
+||| compiled twice per cold measurement, once for the path entries (own build dir,
+||| deleted) and once more with `--dumppathshits` for the runtime chunk. ONE build
+||| carrying both options took 2205 s and 2.5 GB, wrote the same 32154 entries, and a
+||| runtime build seeded with its TTCs took 159 s instead of a full compile; hits
+||| 19484 / 19515 against 19516 (run-to-run wobble of two test groups).
+|||
+||| `OwnDir`: the old behaviour, a fresh dir of this run, removed afterwards.
+||| `SharedWithRuntime d hits`: build in the persistent runtime dir `d` with the
+||| hit-recording option; `d` is emptied BEFORE the build (a module loaded from a
+||| .ttc writes no entry, and a stale TTC must never be taken for an instrumented
+||| one) and KEPT after it, so the runtime chunk only links.
+public export
+data PartsBuildPlan = OwnDir String | SharedWithRuntime String String
+
+export
+Eq PartsBuildPlan where
+  OwnDir a == OwnDir b = a == b
+  SharedWithRuntime a h == SharedWithRuntime b g = a == b && h == g
+  _ == _ = False
+
+||| The switch is IDRIS2COV_ONE_COMPILE (1 / on / true); it needs a safe
+||| IDRIS2COV_RUNTIME_BUILD_DIR. Anything else is the old behaviour: a typo costs a
+||| slow run, never a shared or unsafe directory. Pure and total.
+export
+total
+partsBuildPlan : (oneCompile : Maybe String) -> (runtimeDir : Maybe String)
+              -> (ownDir : String) -> (hitsPath : String) -> PartsBuildPlan
+partsBuildPlan oneCompile runtimeDir ownDir hitsPath =
+  let on = case map (toLower . trim) oneCompile of
+             Just "1" => True
+             Just "on" => True
+             Just "true" => True
+             _ => False in
+  case (on, map trim runtimeDir) of
+    (True, Just d) => if persistentRuntimeDirOk d then SharedWithRuntime d hitsPath else OwnDir ownDir
+    _ => OwnDir ownDir
+
+export
+partsBuildDir : PartsBuildPlan -> String
+partsBuildDir (OwnDir d) = d
+partsBuildDir (SharedWithRuntime d _) = d
+
+export
+partsBuildOpts : PartsBuildPlan -> Maybe String
+partsBuildOpts (OwnDir _) = Nothing
+partsBuildOpts (SharedWithRuntime _ hits) = Just ("--dumppathshits " ++ hits)
+
+||| Only a dir of this run is removed after the build; the shared one is the
+||| runtime chunk's input.
+export
+partsBuildDirRemovedAfter : PartsBuildPlan -> Bool
+partsBuildDirRemovedAfter (OwnDir _) = True
+partsBuildDirRemovedAfter (SharedWithRuntime _ _) = False
+
 ||| How many modules the compiler says it built (`3/289: Building M (src/M.idr)`).
 export
 modulesBuilt : (buildLog : String) -> Nat

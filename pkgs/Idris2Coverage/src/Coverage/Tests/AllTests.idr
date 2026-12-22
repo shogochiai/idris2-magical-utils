@@ -1189,6 +1189,36 @@ test_REQ_COV_UNI_CHEZ_PERDEF_001_wrapper = do
                      , "-q --libdirs x --program y.so arg" ]
     ]
 
+||| REQ_COV_ONE_COMPILE_001: the library build shares the runtime build dir only
+||| when the switch is on AND the runtime dir is a safe persistent name; then it
+||| carries the hit-recording option and its dir is kept. Everything else is the
+||| old own-dir build, removed afterwards, with no opts line.
+test_REQ_COV_ONE_COMPILE_001_plan : IO Bool
+test_REQ_COV_ONE_COMPILE_001_plan = pure $
+  let own  = ".own"
+      h    = "/tmp/h"
+      sh   = partsBuildPlan (Just " On ") (Just " build-pathcov ") own h
+      ipkg = staticPartsIpkgWith (partsBuildOpts sh) "t" (partsBuildDir sh) "src" [] ["A"]
+  in all id
+       [ sh == SharedWithRuntime "build-pathcov" h
+       , partsBuildPlan (Just "1") (Just "build-pathcov") own h == sh
+       , partsBuildPlan (Just "true") (Just "build-pathcov") own h == sh
+       , partsBuildPlan Nothing (Just "build-pathcov") own h == OwnDir own
+       , partsBuildPlan (Just "0") (Just "build-pathcov") own h == OwnDir own
+       , partsBuildPlan (Just "1") Nothing own h == OwnDir own
+       , partsBuildPlan (Just "1") (Just "build") own h == OwnDir own
+       , partsBuildPlan (Just "1") (Just "../x") own h == OwnDir own
+       , partsBuildPlan (Just "1") (Just "") own h == OwnDir own
+       , partsBuildOpts sh == Just "--dumppathshits /tmp/h"
+       , partsBuildOpts (OwnDir own) == Nothing
+       , partsBuildDirRemovedAfter (OwnDir own)
+       , not (partsBuildDirRemovedAfter sh)
+       , elem "builddir = \"build-pathcov\"" (lines ipkg)
+       , elem "opts = \"--dumppathshits /tmp/h\"" (lines ipkg)
+       , not (any (isPrefixOf "opts") (lines (staticPartsIpkgWith Nothing "t" "b" "src" [] ["A"])))
+       , not (any (isPrefixOf "main") (lines ipkg))
+       ]
+
 ||| REQ_COV_STATIC_PARTS_001: the compiler is given a library — no `main`, no
 ||| `executable` — with every module, the package's own dependencies and its own
 ||| build dir; and the parts count as a universe only if the build ended with rc 0
@@ -1439,6 +1469,7 @@ allTests =
   , ("REQ_COV_STATIC_UNIVERSE_001", test_REQ_COV_STATIC_UNIVERSE_001)
   , ("REQ_COV_STATIC_PARTS_001", test_REQ_COV_STATIC_PARTS_001_fold)
   , ("REQ_COV_STATIC_PARTS_001", test_REQ_COV_STATIC_PARTS_001_build)
+  , ("REQ_COV_ONE_COMPILE_001", test_REQ_COV_ONE_COMPILE_001_plan)
   , ("REQ_COV_UNI_CHEZ_PERDEF_001", test_REQ_COV_UNI_CHEZ_PERDEF_001_mode)
   , ("REQ_COV_UNI_CHEZ_PERDEF_001", test_REQ_COV_UNI_CHEZ_PERDEF_001_wrapper)
   , ("REQ_COV_LIN_002", test_LIN_002)
