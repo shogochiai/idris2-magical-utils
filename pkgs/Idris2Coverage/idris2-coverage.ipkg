@@ -23,6 +23,7 @@ modules = Main
         , Coverage.Complexity
         , Coverage.TestHint
         , Coverage.StaticParts
+        , Coverage.PartsStore
         , Coverage.UnifiedRunner
         , Coverage.DumpcasesParser
         , Coverage.TestCoverage

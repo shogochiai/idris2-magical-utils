@@ -16,6 +16,7 @@ import Coverage.Aggregator
 import Coverage.TestRunner
 import Coverage.UnifiedRunner
 import Coverage.StaticParts
+import Coverage.PartsStore
 import Coverage.TestCoverage
 import Coverage.Config
 import Coverage.DumpcasesParser
@@ -25,6 +26,7 @@ import Coverage.Standardization.Types
 import Coverage.Standardization.Model
 import Data.Either
 import Data.List
+import Data.SortedMap
 import Data.String
 import Data.Maybe
 import System
@@ -1219,6 +1221,193 @@ test_REQ_COV_ONE_COMPILE_001_plan = pure $
        , not (any (isPrefixOf "main") (lines ipkg))
        ]
 
+||| REQ_COV_PARTS_STORE_001: the compiler's output is split by its own headers, and
+||| only lines spelled like an entry or a header count as one.
+covering
+test_REQ_COV_PARTS_STORE_001_log : Bool
+test_REQ_COV_PARTS_STORE_001_log = all id
+  [ classifyLogLine "  3/309: Building A.B (src/A/B.idr)\n" == ModuleHeader 3 309 "A.B"
+  , classifyLogLine "12/12: Building Main (Main.idr)" == ModuleHeader 12 12 "Main"
+  , classifyLogLine (entryPrefix ++ "A.f\", \"effect_boundary\": \"PureComputation\", \"paths\": []}") == PathEntry
+  , classifyLogLine "Warning: 1/2: Building is slow" == OtherLine
+  , classifyLogLine "3/309 Building A.B" == OtherLine
+  , classifyLogLine "3/309: Building " == OtherLine
+  , classifyLogLine " 3 | import A" == OtherLine
+  , classifyLogLine "" == OtherLine
+  , entryBoundary (entryPrefix ++ "A.f\", \"effect_boundary\": \"ProcessSpawn\", \"x\": 1}") == ("A.f", "external")
+  , entryBoundary (entryPrefix ++ "A.f\", \"effect_boundary\": \"PureComputation\", \"x\": 1}") == ("A.f", "pure")
+  , isPrefixOf "unread:" (snd (entryBoundary (entryPrefix ++ "A.f\", \"paths\": []}")))
+  , boundaryKey "FileSystemIO" == boundaryKey "NetworkOutcall"
+  , boundaryKey "SomethingNew" == "SomethingNew"
+  ]
+
+||| REQ_COV_PARTS_STORE_001: a boundary counts as changed only for a function present
+||| before and after; the importers of its module are the ones to compile again.
+covering
+test_REQ_COV_PARTS_STORE_001_boundary : Bool
+test_REQ_COV_PARTS_STORE_001_boundary =
+  let mk  : List (String, String) -> BoundaryMap
+      mk  = foldl (flip addBoundary) empty
+      g   = importGraph [ ("A", "module A\n"), ("B", "module B\nimport A\n"), ("C", "module C\nimport public B\n")
+                        , ("D", "module D\nimport Data.List\n"), ("E", "module E\nimport C\nimport D\n") ]
+  in all id
+  [ changedBoundaries (mk [("f", "pure"), ("g", "pure")]) (mk [("f", "external"), ("g", "pure")]) == ["f"]
+  , changedBoundaries (mk [("f", "pure")]) (mk [("f", "pure"), ("h", "external")]) == []
+  , changedBoundaries (mk [("f", "pure"), ("gone", "external")]) (mk [("f", "pure")]) == []
+  , changedBoundaries (mk [("f", "pure")]) (mk [("f", "pure"), ("f", "pure")]) == []
+  , changedBoundaries (mk [("f", "pure"), ("f", "external")]) (mk [("f", "external"), ("f", "external")]) == ["f"]
+  , sort (transitiveImporters g ["A"]) == ["B", "C", "E"]
+  , transitiveImporters g ["D"] == ["E"]
+  , transitiveImporters g ["E"] == []
+  , lookup "D" g == Just []
+  ]
+
+||| REQ_COV_PARTS_STORE_001: the import reader stops at the first declaration, and
+||| the computed order is the compiler's (last import first, repeats dropped); a
+||| printed line that does not fit is refused.
+covering
+test_REQ_COV_PARTS_STORE_001_order : Bool
+test_REQ_COV_PARTS_STORE_001_order =
+  let src = unlines [ "||| doc", "module X", "", "-- import No.Comment", "{- import No.Block", "import No.Block2 -}"
+                    , "import A.B", "import public C.D as Q", "%default total", "import No.Later" ]
+      g   = importGraph [ ("M", "import A\nimport B\n"), ("A", "import Z\n"), ("B", "import Z\n"), ("Z", "") ]
+      o   = buildOrder ["M", "A", "B", "Z"] g
+      ix  : String -> Nat
+      ix m = fromMaybe 99 (lookup m (zip o [1, 2, 3, 4]))
+  in all id
+  [ importsOf src == ["A.B", "C.D"]
+  , length o == 4
+  , ix "Z" < ix "A", ix "Z" < ix "B", ix "A" < ix "M", ix "B" < ix "M"
+  , isRight (orderAgrees o [MkBuiltModule (ix "A") 4 "A", MkBuiltModule (ix "M") 4 "M"])
+  , isRight (orderAgrees o [])
+  , isLeft (orderAgrees o [MkBuiltModule (ix "M") 4 "A"])
+  , isLeft (orderAgrees o [MkBuiltModule (ix "A") 5 "A"])
+  , isLeft (orderAgrees o [MkBuiltModule 5 4 "A"])
+  ]
+
+||| REQ_COV_PARTS_STORE_001: incremental only when nothing outside the sources
+||| changed; the store only under a plain absolute path.
+covering
+test_REQ_COV_PARTS_STORE_001_plan : Bool
+test_REQ_COV_PARTS_STORE_001_plan =
+  let full : StorePlan -> Bool
+      full (FullBuild _) = True
+      full Incremental = False
+  in all id
+  [ storePlan "compiler a\npackage b\n" (Just "compiler a\npackage b") == Incremental
+  , storePlan "compiler a\npackage c\n" (Just "compiler a\npackage b") == FullBuild "changed outside the sources: package c"
+  , full (storePlan "compiler a\n" (Just "compiler a\npackage b"))
+  , full (storePlan "" (Just "compiler a"))
+  , full (storePlan "compiler a" Nothing)
+  , full (storePlan "compiler a" (Just "\n"))
+  , storeRootFor (Just " /home/u/.luci/cov-store ") "luci" == Just "/home/u/.luci/cov-store/luci"
+  , storeRootFor (Just "cov-store") "luci" == Nothing
+  , storeRootFor (Just "/a/../b") "luci" == Nothing
+  , storeRootFor (Just "/a b") "luci" == Nothing
+  , storeRootFor (Just "/") "luci" == Nothing
+  , storeRootFor (Just "/a") "x/y" == Nothing
+  , storeRootFor (Just "/a") "" == Nothing
+  , storeRootFor Nothing "luci" == Nothing
+  , moduleSourcePath "A.B" == "A/B.idr"
+  , sourcePathModule "A/B.idr" == "A.B"
+  , isInfixOf "--dumppaths-json '/s/iso/x.json'" (storeBuildCmd "APP=x" "/p" "t.ipkg" "/s")
+  , isInfixOf "flock -n '/s/build.lock' stdbuf -oL" (storeBuildCmd "APP=x" "/p" "t.ipkg" "/s")
+  ]
+
+||| REQ_COV_PARTS_STORE_001, on a real directory: the mirror takes over content and
+||| not file times, a removed module leaves with its TTC and entries, a TTC without
+||| entries is dropped, a finished log is stored module by module, the module a killed
+||| build was in is not, and importers of a changed boundary are touched.
+covering
+test_REQ_COV_PARTS_STORE_001_disk : IO Bool
+test_REQ_COV_PARTS_STORE_001_disk = do
+  t <- time
+  let w = "/tmp/idris2-cov-parts-store-" ++ show t
+      r = w ++ "/store"
+      sh : String -> IO Bool
+      sh c = map (== 0) (system c)
+      entry : String -> String -> String
+      entry f b = entryPrefix ++ f ++ "\", \"effect_boundary\": \"" ++ b ++ "\", \"paths\": []}\n"
+      hdr : Nat -> String -> String
+      hdr k m = show k ++ "/3: Building " ++ m ++ " (src/" ++ m ++ ".idr)\n"
+  made <- sh ("mkdir -p '" ++ w ++ "/src' && cd '" ++ w ++ "/src' && printf 'module A\\n' > A.idr && "
+              ++ "printf 'module B\\nimport A\\n' > B.idr && printf 'module C\\nimport B\\n' > C.idr && touch TempPathRunner_x.idr")
+  empt <- sh (emptyCmd r)
+  s1   <- sh (syncCmd (w ++ "/src") r)
+  ch1  <- readFile (r ++ "/changed")
+  prep <- sh (storePrepareCmd r)
+  link <- sh ("rm -f '" ++ r ++ "/iso/x.json.parts' 2>/dev/null; [ -L '" ++ r ++ "/iso/x.json.parts' ] || [ \"$(id -u)\" = 0 ]")
+  _    <- writeFile (r ++ "/log") (hdr 1 "A" ++ entry "A.f" "PureComputation" ++ hdr 2 "B" ++ entry "B.f" "PureComputation"
+                                   ++ "Warning: x\n" ++ hdr 3 "C" ++ entry "C.f" "PureComputation" ++ entry "C.g" "PureComputation")
+  _    <- sh ("mkdir -p '" ++ r ++ "/ttc/1' && cd '" ++ r ++ "/ttc/1' && touch A.ttc B.ttc C.ttc Stray.ttc")
+  Right g <- readImportGraph r
+    | Left _ => pure False
+  a1   <- absorbLog r True g
+  cPar <- readFile (r ++ "/parts/C.parts")
+  same <- sh ("touch '" ++ w ++ "/src/A.idr'")
+  s2   <- sh (syncCmd (w ++ "/src") r)
+  ch2  <- readFile (r ++ "/changed")
+  kept <- sh ("cd '" ++ r ++ "/ttc/1' && [ -f A.ttc ] && [ -f C.ttc ] && [ ! -e Stray.ttc ]")
+  _    <- sh ("printf 'module A\\n-- changed\\n' > '" ++ w ++ "/src/A.idr'; touch -d '2020-01-01' '" ++ r ++ "/src/B.idr' '" ++ r ++ "/src/C.idr'")
+  s3   <- sh (syncCmd (w ++ "/src") r)
+  ch3  <- readFile (r ++ "/changed")
+  _    <- writeFile (r ++ "/log") (hdr 1 "A" ++ entry "A.f" "ProcessSpawn" ++ hdr 2 "B" ++ entry "B.f" "Proc")
+  a2   <- absorbLog r False g
+  bOld <- readFile (r ++ "/parts/B.parts")
+  drop <- sh ("cd '" ++ r ++ "/ttc/1' && [ -f A.ttc ] && [ ! -e B.ttc ] && [ -f C.ttc ]")
+  touc <- sh ("[ -n \"$(find '" ++ r ++ "/src/C.idr' -newermt '2021-01-01')\" ]")
+  _    <- sh ("rm '" ++ w ++ "/src/C.idr'")
+  s4   <- sh (syncCmd (w ++ "/src") r)
+  gone <- sh ("[ ! -e '" ++ r ++ "/src/C.idr' ] && [ ! -e '" ++ r ++ "/parts/C.parts' ] && [ ! -e '" ++ r ++ "/ttc/1/C.ttc' ]")
+  lnk  <- sh (linkCmd (w ++ "/build") r ++ " && [ \"$(readlink '" ++ w ++ "/build/src')\" = '" ++ r ++ "/src' ]")
+  unl  <- sh (unlinkCmd (w ++ "/build") ++ " && [ ! -e '" ++ w ++ "/build/src' ] && [ -d '" ++ r ++ "/src' ]")
+  _    <- system ("chmod -R u+w '" ++ w ++ "'; rm -rf '" ++ w ++ "'")
+  let same1 : Either String Absorbed -> List String -> Nat -> List String -> List String -> Bool
+      same1 (Right x) b e bd to = map name x.built == b && x.entries == e && x.boundary == bd && sort x.touched == to
+      same1 (Left _) _ _ _ _ = False
+      textIs : Either FileError String -> String -> Bool
+      textIs got want = either (const False) (== want) got
+  pure $ all id
+    [ made, empt, s1, textIs ch1 "A.idr\nB.idr\nC.idr\n", prep, link
+    , same1 a1 ["A", "B", "C"] 4 [] []
+    , textIs cPar (entry "C.f" "PureComputation" ++ entry "C.g" "PureComputation")
+    , same, s2, textIs ch2 "", kept
+    , s3, textIs ch3 "A.idr\n"
+    , same1 a2 ["A"] 2 ["A.f"] ["B", "C"]
+    , textIs bOld (entry "B.f" "PureComputation"), drop, touc
+    , s4, gone, lnk, unl ]
+
+||| REQ_COV_PARTS_STORE_001: one measurement at a time. The process that holds it may
+||| take it again; a dead owner does not keep it; a compile left behind does.
+covering
+test_REQ_COV_PARTS_STORE_001_lock : IO Bool
+test_REQ_COV_PARTS_STORE_001_lock = do
+  t <- time
+  let r = "/tmp/idris2-cov-parts-lock-" ++ show t
+  first  <- system (lockCmd r ++ " >/dev/null")
+  again  <- system (lockCmd r ++ " >/dev/null")
+  -- another live process: the shell below is the parent of the inner one, not this process
+  other  <- system ("cat > '" ++ r ++ "/try.sh' <<'EOF'\n" ++ lockCmd r ++ "\nEOF\nsh '" ++ r ++ "/try.sh' >/dev/null; exit $?")
+  _      <- system ("echo '1 1' > '" ++ r ++ "/lock/owner'")
+  dead   <- system (lockCmd r ++ " >/dev/null")
+  freed  <- system (unlockCmd r)
+  held   <- system ("(flock -n 9; exec sleep 3) 9> '" ++ r ++ "/build.lock' >/dev/null 2>&1 & sleep 0.5; true")
+  orphan <- system (lockCmd r ++ " >/dev/null")
+  _      <- system ("rm -rf '" ++ r ++ "'")
+  pure (first == 0 && again == 0 && other == 1 && dead == 0 && freed == 0 && held == 0 && orphan == 1)
+
+covering
+test_REQ_COV_PARTS_STORE_001 : IO Bool
+test_REQ_COV_PARTS_STORE_001 = do
+  disk <- test_REQ_COV_PARTS_STORE_001_disk
+  lock <- test_REQ_COV_PARTS_STORE_001_lock
+  let named : List (String, Bool)
+      named = [ ("log", test_REQ_COV_PARTS_STORE_001_log), ("boundary", test_REQ_COV_PARTS_STORE_001_boundary)
+              , ("order", test_REQ_COV_PARTS_STORE_001_order), ("plan", test_REQ_COV_PARTS_STORE_001_plan)
+              , ("disk", disk), ("lock", lock) ]
+  traverse_ (\(n, ok) => if ok then pure () else putStrLn ("    parts store: " ++ n ++ " is wrong")) named
+  pure (all snd named)
+
 ||| REQ_COV_STATIC_PARTS_001: the compiler is given a library — no `main`, no
 ||| `executable` — with every module, the package's own dependencies and its own
 ||| build dir; and the parts count as a universe only if the build ended with rc 0
@@ -1470,6 +1659,7 @@ allTests =
   , ("REQ_COV_STATIC_PARTS_001", test_REQ_COV_STATIC_PARTS_001_fold)
   , ("REQ_COV_STATIC_PARTS_001", test_REQ_COV_STATIC_PARTS_001_build)
   , ("REQ_COV_ONE_COMPILE_001", test_REQ_COV_ONE_COMPILE_001_plan)
+  , ("REQ_COV_PARTS_STORE_001", test_REQ_COV_PARTS_STORE_001)
   , ("REQ_COV_UNI_CHEZ_PERDEF_001", test_REQ_COV_UNI_CHEZ_PERDEF_001_mode)
   , ("REQ_COV_UNI_CHEZ_PERDEF_001", test_REQ_COV_UNI_CHEZ_PERDEF_001_wrapper)
   , ("REQ_COV_LIN_002", test_LIN_002)

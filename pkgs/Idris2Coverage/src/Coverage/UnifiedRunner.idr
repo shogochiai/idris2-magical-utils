@@ -14,6 +14,8 @@ import Coverage.Exclusions
 import Coverage.PathCoverage
 import Coverage.Standardization.Types
 import Coverage.StaticParts
+import Coverage.PartsStore
+import Data.SortedMap
 import System
 import System.Clock
 import System.File
@@ -1619,11 +1621,11 @@ runStaticDumppathsJsonChunks ipkgPath wholeErr = do
         Right paths => runChunks projectDir sourcedir tempBuildDir deps packTomlContent rest (idx + 1) (paths ++ acc)
 
 ||| REQ_COV_STATIC_PARTS_001: read the compiler's parts file one entry at a time.
-readPartsFile : (partsPath : String) -> IO (Either String PartsFold)
-readPartsFile partsPath = do
+readPartsFile : (partsPath : String) -> PartsFold -> IO (Either String PartsFold)
+readPartsFile partsPath st0 = do
   Right h <- openFile partsPath Read
     | Left err => pure $ Left $ "no parts file " ++ partsPath ++ ": " ++ show err
-  result <- loop h emptyPartsFold
+  result <- loop h st0
   closeFile h
   pure result
   where
@@ -1638,6 +1640,169 @@ readPartsFile partsPath = do
            case stepPart (boundarySpecsFor CoreLib) st line of
              Left err => pure $ Left err
              Right st' => loop h st'
+
+||| The universe of the folded entries: the exclusions of the chunked path, the
+||| counts said, the JSON the consumers read.
+partsUniverse : PartsFold -> IO (Either String String)
+partsUniverse st =
+  let excl     = MkLoadedExclusions idris2FullExclusions "builtin"
+      paths    = partsObligations st
+      filtered = filterPathObligations excl emptyExclusionConfig paths
+      dropped  = length paths `minus` length filtered in
+  if null filtered
+     then pure $ Left "Static parts: zero path obligations."
+     else do
+       putStrLn ("    static parts: " ++ show st.entries ++ " function entries, "
+                 ++ show (partsKept st) ++ " kept (first entry of a name); "
+                 ++ show st.repeated ++ " repeated, of which "
+                 ++ show st.repeatedDifferent
+                 ++ " are another function under the same name (its paths are not in the universe)")
+       putStrLn ("    dumppaths exclusions: dropped " ++ show dropped
+                 ++ " of " ++ show (length paths) ++ " obligations"
+                 ++ (if dropped == 0
+                        then " (no pattern matched — exclusion set inert here)"
+                        else ""))
+       traverse_ putStrLn $ renderExclusionBreakdown
+                          $ exclusionBreakdown excl emptyExclusionConfig paths
+       pure $ Right $ pathObligationsToDumppathsJson "static-parts" filtered
+
+||| REQ_COV_PARTS_STORE_001: how a build from the store ended. `StoreUnusable` is a
+||| store that could not be kept (a tool, the disk, a log that does not fit the import
+||| graph): the caller measures the way it did before there was a store.
+data StoreOutcome = StoreUniverse String | StoreBuildFailed String | StoreUnusable String
+
+||| REQ_COV_PARTS_STORE_001: the static universe from the store of this machine (see
+||| Coverage.PartsStore). The caller holds the store's lock.
+staticUniverseFromStore : (root, ipkgPath, buildDir, hitsPath : String) -> IO StoreOutcome
+staticUniverseFromStore root ipkgPath buildDir hitsPath = do
+  let (projectDir, _) = splitPath ipkgPath
+  Right ipkgContent <- readFile ipkgPath
+    | Left err => pure (StoreUnusable ("could not read the ipkg: " ++ show err))
+  let listed = parseIpkgModules ipkgContent
+  let depends = parseIpkgDepends ipkgContent
+  let sourcedir = parseIpkgSourcedir ipkgContent
+  absProjectDir <- toAbsolutePath projectDir
+  uid <- getUniqueId
+  compiler <- resolveIdris2Override
+  let pkgName = "temp-static-store-" ++ uid
+  let tempIpkg = projectDir ++ "/" ++ pkgName ++ ".ipkg"
+  _ <- system ("mkdir -p '" ++ root ++ "'; ( " ++ stampCmd (fromMaybe "idris2" compiler) depends
+               ++ " ) > '" ++ root ++ "/stamp.now' 2>/dev/null")
+  now <- map (either (const "") id) (readFile (root ++ "/stamp.now"))
+  stored <- map (either (const Nothing) Just) (readFile (root ++ "/stamp"))
+  plan <- settle now (storePlan now stored)
+  0 <- system (syncCmd (absProjectDir ++ "/" ++ sourcedir) root)
+    | rc => pure (StoreUnusable ("copying the sources failed, rc=" ++ show rc))
+  0 <- system (linkCmd (absProjectDir ++ "/" ++ buildDir) root)
+    | rc => pure (StoreUnusable ("linking the build dir failed, rc=" ++ show rc))
+  Right () <- writeFile tempIpkg
+                (staticPartsIpkgWith (partsBuildOpts (SharedWithRuntime buildDir hitsPath)) pkgName buildDir
+                                     (buildDir ++ "/src") depends listed)
+    | Left err => pure (StoreUnusable ("could not write " ++ tempIpkg ++ ": " ++ show err))
+  out <- rounds compiler absProjectDir (pkgName ++ ".ipkg") listed (absProjectDir ++ "/" ++ sourcedir) now plan 1
+  removeFileIfExists tempIpkg
+  pure out
+  where
+    say : String -> IO ()
+    say t = putStrLn ("    [parts-store] " ++ t)
+
+    startOver : (now : String) -> IO ()
+    startOver now = do
+      _ <- system (emptyCmd root)
+      ignore (writeFile (root ++ "/stamp") now)
+
+    -- Decide full or incremental, and take in what a killed measurement left.
+    settle : (now : String) -> StorePlan -> IO StorePlan
+    settle now (FullBuild why) = do
+      say ("every module is compiled: " ++ why)
+      startOver now
+      pure (FullBuild why)
+    settle now Incremental = do
+      leftover <- exists (root ++ "/log")
+      if not leftover
+         then pure Incremental
+         else do
+           graph <- readImportGraph root
+           r <- either (pure . Left) (absorbLog root False) graph
+           case r of
+             Right a => do
+               say ("an earlier compile was cut off; " ++ show (length a.built) ++ " of its modules are kept")
+               pure Incremental
+             Left err => settle now (FullBuild ("an earlier compile was cut off and its log is not usable: " ++ err))
+
+    readAll : List String -> PartsFold -> IO (Either String PartsFold)
+    readAll [] st = pure (Right st)
+    readAll (m :: ms) st = do
+      r <- readPartsFile (root ++ "/parts/" ++ m ++ ".parts") st
+      either (pure . Left) (readAll ms) r
+
+    ||| The store did not fit: once from nothing, and a compile from nothing that does
+    ||| not fit either is not a store.
+    again : Maybe String -> (absProjectDir, ipkgName : String) -> (listed : List String) -> (src, now : String)
+         -> StorePlan -> (why : String) -> IO StoreOutcome
+
+    ||| One compile and its bookkeeping. Round after round until no importer had to be
+    ||| compiled again; at most one start from nothing.
+    rounds : Maybe String -> (absProjectDir, ipkgName : String) -> (listed : List String) -> (src, now : String)
+          -> StorePlan -> Nat -> IO StoreOutcome
+    rounds compiler absDir ipkgName listed src now plan n = do
+      0 <- system (storePrepareCmd root)
+        | rc => pure (StoreUnusable ("the log could not be prepared, rc=" ++ show rc))
+      rc <- system (storeBuildCmd (buildPrelude compiler) absDir ipkgName root)
+      tailOut <- logTail
+      Right graph <- readImportGraph root
+        | Left err => pure (StoreUnusable err)
+      r <- absorbLog root (rc == 0) graph
+      let order = buildOrder listed graph
+      case r of
+        Left err => again compiler absDir ipkgName listed src now plan err
+        Right a =>
+          if rc /= 0
+             then case plan of
+                    Incremental =>
+                      if rc == 137
+                         then pure (StoreBuildFailed "the build was killed (rc=137, likely out of memory); what it compiled is kept")
+                         else again compiler absDir ipkgName listed src now plan ("the build ended with rc=" ++ show rc)
+                    FullBuild _ => pure (StoreBuildFailed ("the build ended with rc=" ++ show rc ++ " after "
+                                      ++ show (length a.built) ++ " of " ++ show (length order) ++ " modules" ++ tailOut))
+          else case orderAgrees order a.built of
+            Left err => again compiler absDir ipkgName listed src now plan err
+            Right () => do
+              say ("round " ++ show n ++ ": compiled " ++ show (length a.built) ++ " of " ++ show (length order)
+                   ++ " modules, " ++ show a.entries ++ " function entries"
+                   ++ (if null a.touched then ""
+                       else "; " ++ show (length a.boundary) ++ " functions changed their effect boundary (first: "
+                            ++ fromMaybe "a foreign declaration" (head' a.boundary) ++ "), "
+                            ++ show (length a.touched) ++ " importers are compiled again"))
+              case (a.touched, n < 4) of
+                (_ :: _, True) => rounds compiler absDir ipkgName listed src now plan (S n)
+                (_ :: _, False) => again compiler absDir ipkgName listed src now plan "the effect boundaries did not settle in 4 rounds"
+                ([], _) => do
+                  folded <- readAll order emptyPartsFold
+                  case folded of
+                    Left err => again compiler absDir ipkgName listed src now plan err
+                    Right st => do
+                      u <- partsUniverse st
+                      case u of
+                        Left err => pure (StoreBuildFailed err)
+                        Right json => do
+                          _ <- system ("touch '" ++ root ++ "/complete'")
+                          pure (StoreUniverse json)
+      where
+        logTail : IO String
+        logTail = do
+          let out = root ++ "/tail"
+          _ <- system ("grep -v '^{ \"function_name\"' '" ++ root ++ "/log' | tail -12 | cut -c1-2000 > '" ++ out ++ "'")
+          t <- map (either (const "") id) (readFile out)
+          pure (if trim t == "" then "" else "\nBuild log tail:\n" ++ t)
+
+    again _ _ _ _ _ _ (FullBuild _) why = pure (StoreUnusable why)
+    again compiler absDir ipkgName listed src now Incremental why = do
+      say ("every module is compiled: " ++ why)
+      startOver now
+      0 <- system (syncCmd src root)
+        | rc => pure (StoreUnusable ("copying the sources failed, rc=" ++ show rc))
+      rounds compiler absDir ipkgName listed src now (FullBuild why) 1
 
 ||| REQ_COV_STATIC_PARTS_001: the static path universe of a large package from ONE
 ||| build of the package, without the compiler's executable stage (see
@@ -1717,31 +1882,9 @@ runStaticDumppathsJsonParts ipkgPath = do
            pure $ Left $ "Static parts: " ++ err
                       ++ (if null (trim logTail) then "" else "\nBuild log tail:\n" ++ logTail)
          Right () => do
-           folded <- readPartsFile partsPath
+           folded <- readPartsFile partsPath emptyPartsFold
            cleanup
-           case folded of
-             Left err => pure $ Left $ "Static parts: " ++ err
-             Right st =>
-               let excl     = MkLoadedExclusions idris2FullExclusions "builtin"
-                   paths    = partsObligations st
-                   filtered = filterPathObligations excl emptyExclusionConfig paths
-                   dropped  = length paths `minus` length filtered in
-               if null filtered
-                  then pure $ Left "Static parts: zero path obligations."
-                  else do
-                    putStrLn ("    static parts: " ++ show st.entries ++ " function entries, "
-                              ++ show (partsKept st) ++ " kept (first entry of a name); "
-                              ++ show st.repeated ++ " repeated, of which "
-                              ++ show st.repeatedDifferent
-                              ++ " are another function under the same name (its paths are not in the universe)")
-                    putStrLn ("    dumppaths exclusions: dropped " ++ show dropped
-                              ++ " of " ++ show (length paths) ++ " obligations"
-                              ++ (if dropped == 0
-                                     then " (no pattern matched — exclusion set inert here)"
-                                     else ""))
-                    traverse_ putStrLn $ renderExclusionBreakdown
-                                       $ exclusionBreakdown excl emptyExclusionConfig paths
-                    pure $ Right $ pathObligationsToDumppathsJson "static-parts" filtered
+           either (pure . Left . ("Static parts: " ++)) partsUniverse folded
 
 ||| How a package above the whole-package ceiling gets its static universe:
 ||| `parts` (default, REQ_COV_STATIC_PARTS_001) or `chunks` (the method before it).
@@ -1783,9 +1926,56 @@ staticWholeModuleCeilingIO = do
            Just n => n
            Nothing => staticWholeModuleCeiling
 
-export
-runStaticDumppathsJson : String -> IO (Either String String)
-runStaticDumppathsJson ipkgPath = do
+||| REQ_COV_PARTS_STORE_001: a store this process holds: its directory, the worktree's
+||| build dir (a name inside the project) and the hits path of the library build.
+record PartsStoreUse where
+  constructor MkPartsStoreUse
+  storeRoot : String
+  buildDir  : String
+  hitsPath  : String
+
+||| Take the store of this package on this machine, when one is configured
+||| (IDRIS2COV_PARTS_STORE, together with IDRIS2COV_ONE_COMPILE and a safe
+||| IDRIS2COV_RUNTIME_BUILD_DIR) and no other measurement has it. The links an earlier
+||| measurement left in the build dir go first: without the lock nothing may write
+||| through them.
+openPartsStore : (ipkgPath : String) -> IO (Maybe PartsStoreUse)
+openPartsStore ipkgPath = do
+  let (projectDir, ipkgFile) = splitPath ipkgPath
+  uid <- getUniqueId
+  oneCompileE <- getEnv "IDRIS2COV_ONE_COMPILE"
+  runtimeDirE <- getEnv "IDRIS2COV_RUNTIME_BUILD_DIR"
+  storeE <- getEnv "IDRIS2COV_PARTS_STORE"
+  absProjectDir <- toAbsolutePath projectDir
+  case map trim runtimeDirE of
+    Just d => when (persistentRuntimeDirOk d) $ do
+      _ <- system (unlinkCmd (absProjectDir ++ "/" ++ d))
+      pure ()
+    Nothing => pure ()
+  let key = if isSuffixOf ".ipkg" ipkgFile then substr 0 (minus (length ipkgFile) 5) ipkgFile else ipkgFile
+  let hits = "/tmp/idris2_static_dumppaths_" ++ uid ++ ".hits"
+  case (partsBuildPlan oneCompileE runtimeDirE "" hits, storeRootFor storeE key) of
+    (SharedWithRuntime d _, Just root) => do
+      let why = "/tmp/idris2cov-store-" ++ uid ++ ".txt"
+      rc <- system ("( " ++ lockCmd root ++ " ) > " ++ why ++ " 2>/dev/null")
+      reason <- map (either (const "") trim) (readFile why)
+      removeFileIfExists why
+      if rc == 0
+         then pure (Just (MkPartsStoreUse root d hits))
+         else do
+           putStrLn ("    [parts-store] not used (" ++ (if reason == "" then "rc=" ++ show rc else reason) ++ "): " ++ root)
+           pure Nothing
+    _ => pure Nothing
+
+closePartsStore : Maybe PartsStoreUse -> IO ()
+closePartsStore Nothing = pure ()
+closePartsStore (Just u) = do
+  removeFileIfExistsSafe u.hitsPath
+  ignore (system (unlockCmd u.storeRoot))
+
+||| `runStaticDumppathsJson` with the store the caller holds, if any.
+runStaticDumppathsJsonWith : Maybe PartsStoreUse -> String -> IO (Either String String)
+runStaticDumppathsJsonWith store ipkgPath = do
   -- Install the project's custom LOCAL deps into the forked compiler's package
   -- path FIRST. runStaticDumppathsJsonWhole builds the project's REAL ipkg with a
   -- direct `idris2 --build` (the only path that honours --dumppaths-json), which
@@ -1817,12 +2007,30 @@ runStaticDumppathsJson ipkgPath = do
          else do
            putStrLn $ "    Large package (" ++ show modCount
                    ++ " modules > " ++ show ceiling ++ ")."
-           runStaticDumppathsJsonParts ipkgPath
+           case store of
+             Nothing => runStaticDumppathsJsonParts ipkgPath
+             Just u => do
+               out <- staticUniverseFromStore u.storeRoot ipkgPath u.buildDir u.hitsPath
+               absDir <- toAbsolutePath staticProjectDir
+               let unlink : IO () = do
+                     _ <- system (unlinkCmd (absDir ++ "/" ++ u.buildDir))
+                     pure ()
+               case out of
+                 StoreUniverse json => pure (Right json)
+                 StoreBuildFailed err => do unlink; pure (Left ("Static parts: " ++ err))
+                 StoreUnusable why => do
+                   putStrLn ("    [parts-store] not used (" ++ why ++ "): " ++ u.storeRoot)
+                   unlink
+                   runStaticDumppathsJsonParts ipkgPath
     else do
       whole <- runStaticDumppathsJsonWhole ipkgPath
       case whole of
         Right content => pure $ Right content
         Left err => runStaticDumppathsJsonChunks ipkgPath err
+
+export
+runStaticDumppathsJson : String -> IO (Either String String)
+runStaticDumppathsJson = runStaticDumppathsJsonWith Nothing
 
 ||| Split "path/to/project.ipkg" into ("path/to", "project.ipkg")
 splitIpkgPathLocal : String -> (String, String)
@@ -2888,7 +3096,7 @@ export
 runtimeInputsDigestCmd : (sourcedir, ipkgName, runnerIdr, compiler : String) -> String
 runtimeInputsDigestCmd sourcedir ipkg runner compiler =
   "set -o pipefail 2>/dev/null; { "
-    ++ "find " ++ sourcedir ++ " -name '*.idr' ! -name 'Temp*' -print0 | sort -z | xargs -0 sha256sum && "
+    ++ "find -H " ++ sourcedir ++ " -name '*.idr' ! -name 'Temp*' -print0 | sort -z | xargs -0 sha256sum && "
     ++ "sha256sum " ++ ipkg ++ " " ++ runner ++ " && "
     ++ "b=\"$(command -v " ++ compiler ++ " || echo " ++ compiler ++ ")\" && "
     ++ "r=\"$(readlink -f \"$b\")\" && n=\"$(basename \"$r\")\" && "
@@ -2907,6 +3115,15 @@ reuseRuntimeExecutable (EphemeralRuntimeDir _) _ _ _ = False
 reuseRuntimeExecutable (PersistentRuntimeDir _) now stored exeExists =
   all id [ trim now /= "", map trim stored == Just (trim now), exeExists ]
 
+||| The file time is what makes the compiler compile a module again, so a file that
+||| already says this is left alone.
+writeFileIfDifferent : (path, content : String) -> IO (Either FileError ())
+writeFileIfDifferent path content = do
+  now <- readFile path
+  case now of
+    Right c => if c == content then pure (Right ()) else writeFile path content
+    Left _ => writeFile path content
+
 ||| Run ONE runtime path-hits chunk: build a temp exe over (tempRunner + this
 ||| chunk's test modules), run it with --dumppathshits, return the chunk's hits.
 ||| Each chunk is its own process so the OS reclaims its heap between chunks —
@@ -2914,14 +3131,18 @@ reuseRuntimeExecutable (PersistentRuntimeDir _) now stored exeExists =
 ||| per-chunk and removed by the caller; the project's real build/ is never
 ||| touched. Returns [] on a chunk that fails to produce hits (the denominator
 ||| stays real via the static path; a hit-less chunk just contributes no hits).
+||| `keepRunner`: the sourcedir is the store's mirror, so the runner module stays there
+||| and is written only when its text differs (its file time is what makes the compiler
+||| compile it again).
 runRuntimePathHitsChunk : (projectDir : String)
                        -> (sourcedir : String)
                        -> (projectDepends : List String)
                        -> (packTomlContent : String)
                        -> (chunkTestModules : List String)
                        -> (idx : Nat)
+                       -> (keepRunner : Bool)
                        -> IO (List PathRuntimeHit)
-runRuntimePathHitsChunk projectDir sourcedir projectDepends packTomlContent chunkTestModules idx = do
+runRuntimePathHitsChunk projectDir sourcedir projectDepends packTomlContent chunkTestModules idx keepRunner = do
   uid <- getUniqueId
   absProjectDir <- toAbsolutePath projectDir
   envBuildDir <- getEnv "IDRIS2COV_RUNTIME_BUILD_DIR"
@@ -2948,14 +3169,15 @@ runRuntimePathHitsChunk projectDir sourcedir projectDepends packTomlContent chun
 
   let cleanup : IO ()
       cleanup = do
-        removeFileIfExists tempIdrPath
+        when (not keepRunner) $ removeFileIfExists tempIdrPath
         removeFileIfExists tempIpkgPath
         _ <- system $ "cd " ++ projectDir ++ " && " ++ runtimeBuildDirCleanup rbd
         removeFileIfExists dumppathsPath
         removeFileIfExists pathHitsPath
 
   let runnerSource = generateTempRunner tempModName chunkTestModules
-  Right () <- writeFile tempIdrPath runnerSource
+  written <- writeFileIfDifferent tempIdrPath runnerSource
+  Right () <- pure written
     | Left _ => pure []
 
   let allModules = nub (tempModName :: chunkTestModules)
@@ -3068,15 +3290,16 @@ runRuntimePathHitsChunks : (projectDir : String)
                         -> (sourcedir : String)
                         -> (projectDepends : List String)
                         -> (packTomlContent : String)
+                        -> (keepRunner : Bool)
                         -> (chunks : List (List String))
                         -> (idx : Nat)
                         -> (acc : List PathRuntimeHit)
                         -> IO (List PathRuntimeHit)
-runRuntimePathHitsChunks _ _ _ _ [] _ acc = pure acc
-runRuntimePathHitsChunks projectDir sourcedir deps packTomlContent (mods :: rest) idx acc = do
+runRuntimePathHitsChunks _ _ _ _ _ [] _ acc = pure acc
+runRuntimePathHitsChunks projectDir sourcedir deps packTomlContent keepRunner (mods :: rest) idx acc = do
   putStrLn $ "    Runtime path-hits chunk " ++ show idx ++ " (" ++ show (length mods) ++ " test modules)..."
-  hits <- runRuntimePathHitsChunk projectDir sourcedir deps packTomlContent mods idx
-  runRuntimePathHitsChunks projectDir sourcedir deps packTomlContent rest (idx + 1) (hits ++ acc)
+  hits <- runRuntimePathHitsChunk projectDir sourcedir deps packTomlContent mods idx keepRunner
+  runRuntimePathHitsChunks projectDir sourcedir deps packTomlContent keepRunner rest (idx + 1) (hits ++ acc)
 
 ||| Build and run test modules with forked Idris2 path instrumentation enabled.
 ||| Returns static dumppaths JSON plus runtime path hits from the executed test binary.
@@ -3126,14 +3349,26 @@ runTestsWithPathCoverageArtifacts projectDir projectModules testModules timeout 
       -- never builds the whole package in one process.
       Just projectIpkgPath <- findProjectIpkgPath projectDir
         | Nothing => pure $ Left "Chunked path coverage: no project ipkg found for static denominator"
-      denomResult <- runStaticDumppathsJson projectIpkgPath
+      -- REQ_COV_PARTS_STORE_001: held from the static build to the last chunk; the
+      -- chunks compile and link against the store's TTCs.
+      store <- openPartsStore projectIpkgPath
+      denomResult <- runStaticDumppathsJsonWith store projectIpkgPath
       case denomResult of
-        Left err => pure $ Left $ "Chunked path coverage: static denominator failed: " ++ err
+        Left err => do
+          closePartsStore store
+          pure $ Left $ "Chunked path coverage: static denominator failed: " ++ err
         Right denomJson => do
           -- Numerator: runtime path hits, collected one test-module chunk per
           -- process so peak memory stays bounded.
           let chunks = chunkList runtimeChunkSize testModules
-          hits <- runRuntimePathHitsChunks projectDir sourcedir projectDepends packTomlContent chunks 0 []
+          mirror <- case store of
+            Nothing => pure Nothing
+            Just u => do
+              complete <- exists (u.storeRoot ++ "/complete")
+              pure (if complete then Just (u.buildDir ++ "/src") else Nothing)
+          hits <- runRuntimePathHitsChunks projectDir (fromMaybe sourcedir mirror) projectDepends packTomlContent
+                                           (isJust mirror) chunks 0 []
+          closePartsStore store
           pure $ Right (denomJson, hits)
 
     ||| The original whole-suite single build+run, kept for small suites where the
